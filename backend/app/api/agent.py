@@ -37,7 +37,10 @@ SYSTEM_INSTRUCTION = (
     "points is expected noise; a single point the tool flags as extreme is not, regardless of how few there "
     "are. This caveat is specific to those two tools -- it does not apply to row-count trends, freshness/"
     "staleness checks, or schema-change correlation; treat those as anomalous whenever the tool itself "
-    "indicates a problem."
+    "indicates a problem. freshness_check's verdict is relative to a threshold you chose yourself, so a "
+    "'fresh' verdict does not settle it -- also weigh the table's own historical cadence it reports "
+    "alongside that verdict; a gap many times larger than the table's normal cadence is worth flagging "
+    "even if it is still within your chosen threshold."
     "Finally, list only the anomalous points that meet that bar from each table, and recommend to enable RLS for all tables without it, and to add a column-level audit log for all tables with sensitive data."
 )
 

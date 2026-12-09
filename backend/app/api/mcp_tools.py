@@ -244,12 +244,26 @@ def check_row_count_trend(table_name: str, date_col: str, window_days: int):
                 "2023-01-03: 90\n"
                 "2023-01-04: 150\n"
             )
+    # GROUP BY alone only returns days that have at least one row, so a gap day never
+    # appears -- not even as a zero. Generating the full day range and LEFT JOINing makes
+    # gaps show up explicitly as "day: 0" instead of silently vanishing from the list.
+    # The range stops at yesterday, not today: today is still in progress, so comparing
+    # its partial count to a full historical day always looks like a drop even when
+    # nothing is wrong. Same-day ingestion staleness is freshness_check's job, which
+    # compares actual elapsed time instead of an incomplete day's bucket.
     query = sql.SQL("""
-        SELECT DATE_TRUNC('day', {date_col}) AS day, COUNT(*) AS row_count
-        FROM {table}
-        WHERE {date_col} >= NOW() - INTERVAL %s
-        GROUP BY day
-        ORDER BY day;
+        WITH days AS (
+            SELECT generate_series(
+                DATE_TRUNC('day', NOW() - INTERVAL %s),
+                DATE_TRUNC('day', NOW() - INTERVAL '1 day'),
+                INTERVAL '1 day'
+            ) AS day
+        )
+        SELECT days.day, COUNT(t.{date_col}) AS row_count
+        FROM days
+        LEFT JOIN {table} AS t ON DATE_TRUNC('day', t.{date_col}) = days.day
+        GROUP BY days.day
+        ORDER BY days.day;
     """).format(
         date_col=sql.Identifier(date_col),
         table=sql.Identifier(table_name),
@@ -259,8 +273,12 @@ def check_row_count_trend(table_name: str, date_col: str, window_days: int):
             cur.execute(query, (f"{window_days} days",))
             rows = cur.fetchall()
             trend = "\n".join(f"{row[0].date()}: {row[1]}" for row in rows)
+            note = "\n(today is excluded -- it's still in progress; use freshness_check for same-day staleness)"
+            zero_days = [row[0].date().isoformat() for row in rows if row[1] == 0]
+            zero_note = f"\nDays with zero rows: {', '.join(zero_days)}" if zero_days else ""
+            zero_note += note
             return (
-                f"Row count trend for {table_name} based on {date_col}:\n{trend}"
+                f"Row count trend for {table_name} based on {date_col}:\n{trend}{zero_note}"
             )
 
 # print(check_row_count_trend("orders", "created_at", 7))
@@ -297,12 +315,47 @@ def freshness_check(table_name: str, date_col: str, freshness_threshold_days: in
                     f"No data found in {table_name} for freshness check."
                 )
             days_since_latest = (current_time - latest_date).days
+            # A negative gap means the latest row is dated in the future. That is never
+            # "fresh" -- days_since_latest <= threshold is true for any negative number,
+            # which previously reported future-dated data as the freshest possible case.
+            if days_since_latest < 0:
+                return (
+                    f"Freshness check for {table_name} based on {date_col}:\n"
+                    f"Latest date: {latest_date.date()}\n"
+                    f"The latest record is dated {abs(days_since_latest)} day(s) in the future "
+                    "relative to the database's current time. This is not freshness -- it is a "
+                    "data-quality problem (future-dated rows) and should be reported as such."
+                )
+            cadence_query = sql.SQL("""
+                WITH gaps AS (
+                    SELECT {date_col} - LAG({date_col}) OVER (ORDER BY {date_col}) AS gap
+                    FROM {table}
+                )
+                SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM gap))
+                FROM gaps WHERE gap IS NOT NULL;
+            """).format(date_col=sql.Identifier(date_col), table=sql.Identifier(table_name))
+            cur.execute(cadence_query)
+            median_gap_s = cur.fetchone()[0]
+            # The caller picks the threshold, which has no anchor to this table's actual
+            # cadence -- a 7-day threshold on a table that updates every few hours will
+            # call 5-day-old data "fresh". Report the table's own historical cadence
+            # alongside the verdict so that mismatch is visible either way.
+            cadence_note = ""
+            if median_gap_s is not None:
+                median_gap_days = median_gap_s / 86400
+                cadence_note = (
+                    f"\nFor context, this table's median gap between consecutive rows is "
+                    f"{median_gap_days:.2f} day(s) historically; the current gap of "
+                    f"{days_since_latest} day(s) is {days_since_latest / median_gap_days:.1f}x that, "
+                    "regardless of the threshold used below."
+                ) if median_gap_days > 0 else ""
             is_fresh = days_since_latest <= freshness_threshold_days
             return (
                 f"Freshness check for {table_name} based on {date_col}:\n"
                 f"Latest date: {latest_date.date()}\n"
                 f"Freshness threshold: {freshness_threshold_days} days\n"
                 f"Data is {'fresh' if is_fresh else 'stale'}."
+                f"{cadence_note}"
             )
 
 @mcp.tool
