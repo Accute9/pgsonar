@@ -31,7 +31,20 @@ SYSTEM_INSTRUCTION = (
     "found in plain English. If nothing looks anomalous, say so."
     "For every tool you use, include a short summary of why you are using it and what you are looking for."
     "IF applicable, attempt to link anomalies to recent schema changes. If you find anomalies, suggest a course of action to fix them."
-    "Finally, list all anomalous points from each table, and recommend to enable RLS for all tables without it, and to add a column-level audit log for all tables with sensitive data."
+    "The numeric outlier tools (check_iqr_outlier, check_zscore_outlier) tell you directly whether an "
+    "outlier's rate and severity are within expected statistical noise, elevated, or extreme -- trust that "
+    "verdict rather than treating every non-empty outlier list as anomalous. A handful of statistically rare "
+    "points is expected noise; a single point the tool flags as extreme is not, regardless of how few there "
+    "are. This caveat is specific to those two tools -- it does not apply to row-count trends, freshness/"
+    "staleness checks, or schema-change correlation; treat those as anomalous whenever the tool itself "
+    "indicates a problem. freshness_check's verdict is relative to a threshold you chose yourself, so a "
+    "'fresh' verdict does not settle it -- also weigh the table's own historical cadence it reports "
+    "alongside that verdict; a gap many times larger than the table's normal cadence is worth flagging "
+    "even if it is still within your chosen threshold. When calling check_iqr_outlier or "
+    "check_zscore_outlier on a table that has a date/timestamp column, pass that column as date_col "
+    "-- it tells you whether outliers are scattered or all from one day, which is often the difference "
+    "between noise and a specific batch job or pipeline bug worth naming."
+    "Finally, list only the anomalous points that meet that bar from each table, and recommend to enable RLS for all tables without it, and to add a column-level audit log for all tables with sensitive data."
 )
 
 # A separate step, run before any tool is called, that has the same underlying model
