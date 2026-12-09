@@ -1,11 +1,35 @@
 from fastmcp import FastMCP
 from dotenv import load_dotenv
+import math
 import os
 import psycopg2
 from psycopg2 import sql
 
 mcp = FastMCP("supabase-anomaly-checks")
 load_dotenv()
+
+
+def _noise_note(outlier_count, total, expected_rate):
+    """Compare an observed outlier rate to the rate expected by chance alone.
+
+    A roughly-normal column will always have a few points past a fixed statistical
+    fence (e.g. ~0.7% of rows past the 1.5x IQR fences, ~0.3% past 3 sigma) even when
+    nothing is wrong. Without this context the model tends to report any non-empty
+    outlier list as an anomaly, which is a big source of false positives on clean data.
+    """
+    if total == 0:
+        return ""
+    observed_rate = outlier_count / total
+    if observed_rate <= expected_rate * 2:
+        return (
+            f"\n{outlier_count}/{total} rows ({observed_rate:.2%}) fall outside the fence, which is "
+            f"within the ~{expected_rate:.1%} rate expected by chance for a roughly normal distribution. "
+            "On its own this is expected noise, not evidence of a data-quality problem."
+        )
+    return (
+        f"\n{outlier_count}/{total} rows ({observed_rate:.2%}) fall outside the fence, well above the "
+        f"~{expected_rate:.1%} rate expected by chance. This rate is elevated and worth investigating."
+    )
 
 def get_schema():
     """
@@ -127,11 +151,15 @@ def check_iqr_outlier(col_name: str, table_name: str):
             """).format(col=sql.Identifier(col_name), table=sql.Identifier(table_name))
             cur.execute(outlier_query, (lower_bound, upper_bound))
             outliers = [row[0] for row in cur.fetchall()]
+            cur.execute(sql.SQL("SELECT COUNT(*) FROM {table}").format(table=sql.Identifier(table_name)))
+            total = cur.fetchone()[0]
+            # ~0.35% of a normal distribution falls past each 1.5x IQR fence (Tukey), ~0.7% combined.
             return (
                 f"Outliers for {col_name} in {table_name}:\n"
                 f"Lower bound: {lower_bound}\n"
                 f"Upper bound: {upper_bound}\n"
                 f"Outliers: {outliers}"
+                f"{_noise_note(len(outliers), total, expected_rate=0.007)}"
             )
 
 # print(check_iqr_outlier("amount", "orders"))
@@ -167,10 +195,15 @@ def check_zscore_outlier(col_name: str, table_name: str, threshold: float = 3.0)
             """).format(col=sql.Identifier(col_name), table=sql.Identifier(table_name))
             cur.execute(zscore_query, (mean, stddev, threshold))
             outliers = [row[0] for row in cur.fetchall()]
+            cur.execute(sql.SQL("SELECT COUNT(*) FROM {table}").format(table=sql.Identifier(table_name)))
+            total = cur.fetchone()[0]
+            # Two-tailed probability of |z| > threshold under a standard normal distribution.
+            expected_rate = math.erfc(threshold / math.sqrt(2))
             return (
                 f"Outliers for {col_name} in {table_name}:\n"
                 f"Threshold: {threshold}\n"
                 f"Outliers: {outliers}"
+                f"{_noise_note(len(outliers), total, expected_rate)}"
             )
 
 # print(check_zscore_outlier("amount", "orders", 3.0))

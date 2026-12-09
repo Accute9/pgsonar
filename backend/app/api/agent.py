@@ -31,7 +31,11 @@ SYSTEM_INSTRUCTION = (
     "found in plain English. If nothing looks anomalous, say so."
     "For every tool you use, include a short summary of why you are using it and what you are looking for."
     "IF applicable, attempt to link anomalies to recent schema changes. If you find anomalies, suggest a course of action to fix them."
-    "Finally, list all anomalous points from each table, and recommend to enable RLS for all tables without it, and to add a column-level audit log for all tables with sensitive data."
+    "A handful of statistical outliers in a reasonably sized sample is expected noise, not an anomaly -- "
+    "the outlier tools tell you the rate expected by chance; only call something anomalous if the rate "
+    "is clearly elevated above that baseline, or corroborated by other evidence (a trend break, a schema "
+    "change, stale data). Do not report an outlier as an anomaly on its magnitude or existence alone."
+    "Finally, list only the anomalous points that meet that bar from each table, and recommend to enable RLS for all tables without it, and to add a column-level audit log for all tables with sensitive data."
 )
 
 # A separate step, run before any tool is called, that has the same underlying model
