@@ -9,22 +9,35 @@ mcp = FastMCP("supabase-anomaly-checks")
 load_dotenv()
 
 
-def _noise_note(outlier_count, total, expected_rate):
-    """Compare an observed outlier rate to the rate expected by chance alone.
+def _noise_note(outlier_count, total, expected_rate, max_severity=0, severity_unit="", extreme_severity=None):
+    """Compare an observed outlier rate to the rate expected by chance alone, and flag
+    when even a single point is extreme enough to matter regardless of count.
 
     A roughly-normal column will always have a few points past a fixed statistical
     fence (e.g. ~0.7% of rows past the 1.5x IQR fences, ~0.3% past 3 sigma) even when
-    nothing is wrong. Without this context the model tends to report any non-empty
-    outlier list as an anomaly, which is a big source of false positives on clean data.
+    nothing is wrong -- that's the rate check. But rate alone misses a single wildly
+    extreme point (e.g. one order at $1.25M among ~$45 orders): low count, enormous
+    severity. The severity check exists so that case isn't waved off as noise just
+    because it's rare.
     """
     if total == 0:
         return ""
     observed_rate = outlier_count / total
-    if observed_rate <= expected_rate * 2:
+    rate_is_noise = observed_rate <= expected_rate * 2
+    is_extreme = extreme_severity is not None and max_severity > extreme_severity
+
+    if rate_is_noise and not is_extreme:
         return (
             f"\n{outlier_count}/{total} rows ({observed_rate:.2%}) fall outside the fence, which is "
             f"within the ~{expected_rate:.1%} rate expected by chance for a roughly normal distribution. "
             "On its own this is expected noise, not evidence of a data-quality problem."
+        )
+    if rate_is_noise and is_extreme:
+        return (
+            f"\n{outlier_count}/{total} rows ({observed_rate:.2%}) fall outside the fence -- a low rate, "
+            f"consistent with chance alone. But the most extreme point is {max_severity:.1f} {severity_unit}, "
+            "far beyond what normal noise produces. A low count does not rule out a genuine problem here; "
+            "the extreme point itself is worth investigating."
         )
     return (
         f"\n{outlier_count}/{total} rows ({observed_rate:.2%}) fall outside the fence, well above the "
@@ -153,13 +166,18 @@ def check_iqr_outlier(col_name: str, table_name: str):
             outliers = [row[0] for row in cur.fetchall()]
             cur.execute(sql.SQL("SELECT COUNT(*) FROM {table}").format(table=sql.Identifier(table_name)))
             total = cur.fetchone()[0]
+            # Distance beyond the fence, in IQR units, so one wildly extreme point (e.g. 60,000
+            # IQRs out) isn't waved off as noise just because it's the only one.
+            max_severity = max(
+                (max(0, (lower_bound - x) / iqr, (x - upper_bound) / iqr) for x in outliers), default=0
+            ) if iqr else 0
             # ~0.35% of a normal distribution falls past each 1.5x IQR fence (Tukey), ~0.7% combined.
             return (
                 f"Outliers for {col_name} in {table_name}:\n"
                 f"Lower bound: {lower_bound}\n"
                 f"Upper bound: {upper_bound}\n"
                 f"Outliers: {outliers}"
-                f"{_noise_note(len(outliers), total, expected_rate=0.007)}"
+                f"{_noise_note(len(outliers), total, expected_rate=0.007, max_severity=max_severity, severity_unit='extra IQRs beyond the fence', extreme_severity=3)}"
             )
 
 # print(check_iqr_outlier("amount", "orders"))
@@ -199,11 +217,14 @@ def check_zscore_outlier(col_name: str, table_name: str, threshold: float = 3.0)
             total = cur.fetchone()[0]
             # Two-tailed probability of |z| > threshold under a standard normal distribution.
             expected_rate = math.erfc(threshold / math.sqrt(2))
+            # Actual |z| of each outlier, so one point at z=83,000 isn't waved off as noise
+            # just because it's the only one past the filter threshold.
+            max_severity = max((abs((x - mean) / stddev) for x in outliers), default=0)
             return (
                 f"Outliers for {col_name} in {table_name}:\n"
                 f"Threshold: {threshold}\n"
                 f"Outliers: {outliers}"
-                f"{_noise_note(len(outliers), total, expected_rate)}"
+                f"{_noise_note(len(outliers), total, expected_rate, max_severity=max_severity, severity_unit='standard deviations from the mean', extreme_severity=threshold * 2)}"
             )
 
 # print(check_zscore_outlier("amount", "orders", 3.0))

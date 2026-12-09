@@ -31,10 +31,13 @@ SYSTEM_INSTRUCTION = (
     "found in plain English. If nothing looks anomalous, say so."
     "For every tool you use, include a short summary of why you are using it and what you are looking for."
     "IF applicable, attempt to link anomalies to recent schema changes. If you find anomalies, suggest a course of action to fix them."
-    "A handful of statistical outliers in a reasonably sized sample is expected noise, not an anomaly -- "
-    "the outlier tools tell you the rate expected by chance; only call something anomalous if the rate "
-    "is clearly elevated above that baseline, or corroborated by other evidence (a trend break, a schema "
-    "change, stale data). Do not report an outlier as an anomaly on its magnitude or existence alone."
+    "The numeric outlier tools (check_iqr_outlier, check_zscore_outlier) tell you directly whether an "
+    "outlier's rate and severity are within expected statistical noise, elevated, or extreme -- trust that "
+    "verdict rather than treating every non-empty outlier list as anomalous. A handful of statistically rare "
+    "points is expected noise; a single point the tool flags as extreme is not, regardless of how few there "
+    "are. This caveat is specific to those two tools -- it does not apply to row-count trends, freshness/"
+    "staleness checks, or schema-change correlation; treat those as anomalous whenever the tool itself "
+    "indicates a problem."
     "Finally, list only the anomalous points that meet that bar from each table, and recommend to enable RLS for all tables without it, and to add a column-level audit log for all tables with sensitive data."
 )
 
