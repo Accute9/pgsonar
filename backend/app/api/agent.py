@@ -40,7 +40,10 @@ SYSTEM_INSTRUCTION = (
     "indicates a problem. freshness_check's verdict is relative to a threshold you chose yourself, so a "
     "'fresh' verdict does not settle it -- also weigh the table's own historical cadence it reports "
     "alongside that verdict; a gap many times larger than the table's normal cadence is worth flagging "
-    "even if it is still within your chosen threshold."
+    "even if it is still within your chosen threshold. When calling check_iqr_outlier or "
+    "check_zscore_outlier on a table that has a date/timestamp column, pass that column as date_col "
+    "-- it tells you whether outliers are scattered or all from one day, which is often the difference "
+    "between noise and a specific batch job or pipeline bug worth naming."
     "Finally, list only the anomalous points that meet that bar from each table, and recommend to enable RLS for all tables without it, and to add a column-level audit log for all tables with sensitive data."
 )
 

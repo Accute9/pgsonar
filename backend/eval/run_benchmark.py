@@ -248,7 +248,7 @@ def template_exists():
     return found
 
 
-async def main(clean_runs, only, resume, faults_set, prompt):
+async def main(clean_runs, only, resume, faults_set, prompt, repeats=1, in_coverage_only=False):
     from langchain_google_genai import ChatGoogleGenerativeAI
     from app.api.agent import MODEL, GEMINI_API_KEY
 
@@ -261,7 +261,12 @@ async def main(clean_runs, only, resume, faults_set, prompt):
         agent_module.SYSTEM_INSTRUCTION = V1_SYSTEM_INSTRUCTION
         agent_module.PLANNER_INSTRUCTION = V1_PLANNER_INSTRUCTION
     fault_list = HOLDOUT_FAULTS if faults_set == "holdout" else FAULTS
-    print(f"Prompt: {prompt}. Fault set: {faults_set} ({len(fault_list)} faults).")
+    # Faults with no detection tool always score 0 by construction -- repeating them adds
+    # cost, not information. in_coverage_only drops them so the sample budget goes toward
+    # faults where the hit rate is actually uncertain.
+    if in_coverage_only:
+        fault_list = tuple(f for f in fault_list if f.in_tool_coverage)
+    print(f"Prompt: {prompt}. Fault set: {faults_set} ({len(fault_list)} faults). Repeats: {repeats}.")
 
     RESULTS_DIR.mkdir(exist_ok=True)
     if resume:
@@ -293,17 +298,21 @@ async def main(clean_runs, only, resume, faults_set, prompt):
         print(f"  {label:<24} {flag:<8} report@{t_str}  tools={run['tool_calls']}"
               + (f"  ERROR={run['error']}" if run["error"] else ""))
 
-    for fault in fault_list:
-        key = f"{fault.id}@{prompt}"
-        if (only and fault.id not in only) or key in done:
-            continue
-        print(f"[{fault.id}] {fault.category}")
-        db_url = inject(fault, f"bench_{fault.id.lower()}")
-        run, run["rate_limit_retries"] = await with_retry(f"scan {fault.id}", lambda: run_scan(db_url))
-        verdict, _ = await with_retry(f"judge {fault.id}", lambda: asyncio.to_thread(
-            judge, judge_llm, fault.description, run["report"]))
-        record("fault", key, fault.description, fault.in_tool_coverage, run, verdict)
-        drop_database(f"bench_{fault.id.lower()}")
+    for rep in range(1, repeats + 1):
+        rep_suffix = f"-r{rep}" if repeats > 1 else ""
+        for fault in fault_list:
+            key = f"{fault.id}{rep_suffix}@{prompt}"
+            if (only and fault.id not in only) or key in done:
+                continue
+            label = f"{fault.id} rep {rep}" if repeats > 1 else fault.id
+            print(f"[{label}] {fault.category}")
+            dbname = f"bench_{fault.id.lower()}{rep_suffix.replace('-', '_')}"
+            db_url = inject(fault, dbname)
+            run, run["rate_limit_retries"] = await with_retry(f"scan {key}", lambda: run_scan(db_url))
+            verdict, _ = await with_retry(f"judge {key}", lambda: asyncio.to_thread(
+                judge, judge_llm, fault.description, run["report"]))
+            record("fault", key, fault.description, fault.in_tool_coverage, run, verdict)
+            drop_database(dbname)
 
     print(f"[clean] {clean_runs} runs on the clean database")
     for i in range(1, clean_runs + 1):
@@ -370,6 +379,10 @@ if __name__ == "__main__":
     parser.add_argument("--faults-set", choices=["tuned", "holdout"], default="tuned")
     parser.add_argument("--prompt", choices=["v1", "v2"], default="v2",
                         help="v1 = prompts before the 2026-10-06 revision; v2 = current agent.py")
+    parser.add_argument("--repeats", type=int, default=1,
+                        help="Run each fault this many times (distinct labels: F01-r1, F01-r2, ...)")
+    parser.add_argument("--in-coverage-only", action="store_true",
+                        help="Skip faults with no detection tool (in_tool_coverage=False)")
     args = parser.parse_args()
     asyncio.run(main(args.clean_runs, set(args.only) if args.only else None, args.resume,
-                     args.faults_set, args.prompt))
+                     args.faults_set, args.prompt, args.repeats, args.in_coverage_only))

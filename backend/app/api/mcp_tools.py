@@ -1,5 +1,6 @@
 from fastmcp import FastMCP
 from dotenv import load_dotenv
+from collections import Counter
 import math
 import os
 import psycopg2
@@ -43,6 +44,27 @@ def _noise_note(outlier_count, total, expected_rate, max_severity=0, severity_un
         f"\n{outlier_count}/{total} rows ({observed_rate:.2%}) fall outside the fence, well above the "
         f"~{expected_rate:.1%} rate expected by chance. This rate is elevated and worth investigating."
     )
+
+
+def _cluster_note(dates):
+    """Flag when outliers aren't scattered but concentrated on one day.
+
+    Outlier tools only ever returned raw values, with no way to tell "a few scattered
+    bad points" apart from "every one of these happened on the same day" -- the latter
+    usually means a batch job or a pipeline bug on that date, not independent noise.
+    """
+    if not dates:
+        return ""
+    counts = Counter(d for d in dates if d is not None)
+    if not counts:
+        return ""
+    top_date, top_count = counts.most_common(1)[0]
+    if top_count > 1 and top_count / len(dates) >= 0.5:
+        return (
+            f"\n{top_count} of {len(dates)} outliers are all from {top_date} -- a same-day cluster "
+            "like this usually points to a batch job or a bug on that specific date, not scattered noise."
+        )
+    return ""
 
 def get_schema():
     """
@@ -129,9 +151,12 @@ def get_column_stats(col_name: str, table_name: str):
 # print(get_column_stats("amount", "orders"))
 
 @mcp.tool
-def check_iqr_outlier(col_name: str, table_name: str):
+def check_iqr_outlier(col_name: str, table_name: str, date_col: str = None):
     """
-    Checks for outliers in a given column of a table using the IQR method
+    Checks for outliers in a given column of a table using the IQR method.
+    Pass date_col (e.g. "created_at") to also see whether the outliers are scattered
+    or concentrated on one day -- a cluster on a single date usually means a batch job
+    or pipeline bug that day, which a bare list of values can't reveal on its own.
     """
     SUPABASE_DB_URL = os.environ.get("SUPABASE_DB_URL")
     if not SUPABASE_DB_URL:
@@ -158,12 +183,17 @@ def check_iqr_outlier(col_name: str, table_name: str):
             iqr = q3 - q1
             lower_bound = q1 - 1.5 * iqr
             upper_bound = q3 + 1.5 * iqr
+            select_cols = sql.SQL("{col}, {date_col}").format(
+                col=sql.Identifier(col_name), date_col=sql.Identifier(date_col)
+            ) if date_col else sql.Identifier(col_name)
             outlier_query = sql.SQL("""
-                SELECT {col} FROM {table}
+                SELECT {select_cols} FROM {table}
                 WHERE {col} < %s OR {col} > %s;
-            """).format(col=sql.Identifier(col_name), table=sql.Identifier(table_name))
+            """).format(select_cols=select_cols, col=sql.Identifier(col_name), table=sql.Identifier(table_name))
             cur.execute(outlier_query, (lower_bound, upper_bound))
-            outliers = [row[0] for row in cur.fetchall()]
+            outlier_rows = cur.fetchall()
+            outliers = [row[0] for row in outlier_rows]
+            dates = [row[1].date().isoformat() if row[1] else None for row in outlier_rows] if date_col else []
             cur.execute(sql.SQL("SELECT COUNT(*) FROM {table}").format(table=sql.Identifier(table_name)))
             total = cur.fetchone()[0]
             # Distance beyond the fence, in IQR units, so one wildly extreme point (e.g. 60,000
@@ -176,16 +206,20 @@ def check_iqr_outlier(col_name: str, table_name: str):
                 f"Outliers for {col_name} in {table_name}:\n"
                 f"Lower bound: {lower_bound}\n"
                 f"Upper bound: {upper_bound}\n"
-                f"Outliers: {outliers}"
+                f"Outliers: {list(zip(outliers, dates)) if date_col else outliers}"
+                f"{_cluster_note(dates)}"
                 f"{_noise_note(len(outliers), total, expected_rate=0.007, max_severity=max_severity, severity_unit='extra IQRs beyond the fence', extreme_severity=3)}"
             )
 
 # print(check_iqr_outlier("amount", "orders"))
 
 @mcp.tool
-def check_zscore_outlier(col_name: str, table_name: str, threshold: float = 3.0):
+def check_zscore_outlier(col_name: str, table_name: str, threshold: float = 3.0, date_col: str = None):
     """
-    Checks for outliers in a given column of a table using the Z-score method
+    Checks for outliers in a given column of a table using the Z-score method.
+    Pass date_col (e.g. "created_at") to also see whether the outliers are scattered
+    or concentrated on one day -- a cluster on a single date usually means a batch job
+    or pipeline bug that day, which a bare list of values can't reveal on its own.
     """
     SUPABASE_DB_URL = os.environ.get("SUPABASE_DB_URL")
     if not SUPABASE_DB_URL:
@@ -207,12 +241,17 @@ def check_zscore_outlier(col_name: str, table_name: str, threshold: float = 3.0)
                     f"Cannot compute z-scores for {col_name} in {table_name}: "
                     "standard deviation is zero or undefined (no variance in the data)."
                 )
+            select_cols = sql.SQL("{col}, {date_col}").format(
+                col=sql.Identifier(col_name), date_col=sql.Identifier(date_col)
+            ) if date_col else sql.Identifier(col_name)
             zscore_query = sql.SQL("""
-                SELECT {col} FROM {table}
+                SELECT {select_cols} FROM {table}
                 WHERE ABS(({col} - %s) / %s) > %s;
-            """).format(col=sql.Identifier(col_name), table=sql.Identifier(table_name))
+            """).format(select_cols=select_cols, col=sql.Identifier(col_name), table=sql.Identifier(table_name))
             cur.execute(zscore_query, (mean, stddev, threshold))
-            outliers = [row[0] for row in cur.fetchall()]
+            outlier_rows = cur.fetchall()
+            outliers = [row[0] for row in outlier_rows]
+            dates = [row[1].date().isoformat() if row[1] else None for row in outlier_rows] if date_col else []
             cur.execute(sql.SQL("SELECT COUNT(*) FROM {table}").format(table=sql.Identifier(table_name)))
             total = cur.fetchone()[0]
             # Two-tailed probability of |z| > threshold under a standard normal distribution.
@@ -223,7 +262,8 @@ def check_zscore_outlier(col_name: str, table_name: str, threshold: float = 3.0)
             return (
                 f"Outliers for {col_name} in {table_name}:\n"
                 f"Threshold: {threshold}\n"
-                f"Outliers: {outliers}"
+                f"Outliers: {list(zip(outliers, dates)) if date_col else outliers}"
+                f"{_cluster_note(dates)}"
                 f"{_noise_note(len(outliers), total, expected_rate, max_severity=max_severity, severity_unit='standard deviations from the mean', extreme_severity=threshold * 2)}"
             )
 
@@ -244,6 +284,15 @@ def check_row_count_trend(table_name: str, date_col: str, window_days: int):
                 "2023-01-03: 90\n"
                 "2023-01-04: 150\n"
             )
+    # window_days is caller-chosen with no anchor to how far back a gap might be -- a
+    # model that asks for 7 days can't see a gap that happened 15 days ago. Silently
+    # widening too-narrow requests (and saying so) protects against that blind spot
+    # without requiring the caller to guess the right window up front.
+    effective_window = max(window_days, 30)
+    widen_note = (
+        f"\n(requested window was {window_days} days; widened to {effective_window} to avoid "
+        "missing a gap or spike outside a too-narrow window)"
+    ) if effective_window != window_days else ""
     # GROUP BY alone only returns days that have at least one row, so a gap day never
     # appears -- not even as a zero. Generating the full day range and LEFT JOINing makes
     # gaps show up explicitly as "day: 0" instead of silently vanishing from the list.
@@ -270,10 +319,11 @@ def check_row_count_trend(table_name: str, date_col: str, window_days: int):
     )
     with psycopg2.connect(SUPABASE_DB_URL) as conn:
         with conn.cursor() as cur:
-            cur.execute(query, (f"{window_days} days",))
+            cur.execute(query, (f"{effective_window} days",))
             rows = cur.fetchall()
             trend = "\n".join(f"{row[0].date()}: {row[1]}" for row in rows)
             note = "\n(today is excluded -- it's still in progress; use freshness_check for same-day staleness)"
+            note += widen_note
             zero_days = [row[0].date().isoformat() for row in rows if row[1] == 0]
             zero_note = f"\nDays with zero rows: {', '.join(zero_days)}" if zero_days else ""
             zero_note += note

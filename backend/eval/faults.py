@@ -173,7 +173,9 @@ FAULTS = (
         "F19", "todays_orders_missing",
         "No orders exist for today. Orders were deleted from the start of the current day onward.",
         ("DELETE FROM orders WHERE created_at >= date_trunc('day', now())",),
-        True,
+        # check_row_count_trend deliberately excludes today (a partial day always looks
+        # like a drop otherwise -- see mcp_tools.py), so no current tool can see this.
+        False,
     ),
     Fault(
         "F20", "mild_staleness",
